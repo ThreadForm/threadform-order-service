@@ -40,18 +40,31 @@ public class OrderService {
 		this.notificationClient = RestClient.create(notificationUrl);
 	}
 
-	public OrderDocument checkout(CheckoutRequest request) {
-		String guestId = validateUuid(request.guestId(), "Guest ID");
+	public OrderDocument checkoutGuest(String guestIdValue, CheckoutRequest request) {
+		String guestId = validateUuid(guestIdValue, "Guest ID");
+		return checkout(guestStorageId(guestId), guestId, false, request);
+	}
+
+	public OrderDocument checkoutAccount(String accountIdValue, CheckoutRequest request) {
+		String accountId = validateUuid(accountIdValue, "Account ID");
+		return checkout(accountCartId(accountId), accountId, true, request);
+	}
+
+	private OrderDocument checkout(
+			String orderOwnerId,
+			String cartPathId,
+			boolean accountCart,
+			CheckoutRequest request) {
 		String checkoutId = validateUuid(request.checkoutId(), "Checkout ID");
 		OrderDocument existing = orders.findById(checkoutId).orElse(null);
 		if (existing != null) {
-			if (!existing.guestId().equals(guestId)) {
+			if (!existing.guestId().equals(orderOwnerId)) {
 				throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found.");
 			}
 			return existing;
 		}
 
-		CartSnapshot cart = getCart(guestId);
+		CartSnapshot cart = getCart(cartPathId, accountCart);
 		if (cart == null || cart.items() == null || cart.items().isEmpty()) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Your bag is empty.");
 		}
@@ -75,7 +88,7 @@ public class OrderService {
 
 		OrderDocument order = new OrderDocument(
 				checkoutId,
-				guestId,
+				orderOwnerId,
 				items,
 				total,
 				currency,
@@ -144,7 +157,7 @@ public class OrderService {
 		order = saveWithStatus(order, "CONFIRMED", transactionId, "PENDING", "PENDING");
 		try {
 			cartClient.delete()
-					.uri("/api/cart/{guestId}", guestId)
+					.uri(accountCart ? "/api/account/cart/{accountId}" : "/api/cart/{guestId}", cartPathId)
 					.retrieve()
 					.toBodilessEntity();
 			order = saveWithStatus(order, "CONFIRMED", order.paymentTransactionId(), "PENDING", "CLEARED");
@@ -157,7 +170,7 @@ public class OrderService {
 		try {
 			notificationClient.post()
 					.uri("/api/notifications")
-					.body(new NotificationRequest(checkoutId, guestId))
+					.body(new NotificationRequest(checkoutId, orderOwnerId))
 					.retrieve()
 					.toBodilessEntity();
 			order = saveWithStatus(order, "CONFIRMED", order.paymentTransactionId(), "CREATED", order.cartStatus());
@@ -171,13 +184,18 @@ public class OrderService {
 
 	public List<OrderDocument> getOrders(String guestId) {
 		String id = validateUuid(guestId, "Guest ID");
-		return orders.findAllByGuestIdOrderByCreatedAtDesc(id);
+		return orders.findAllByGuestIdOrderByCreatedAtDesc(guestStorageId(id));
 	}
 
-	private CartSnapshot getCart(String guestId) {
+	public List<OrderDocument> getAccountOrders(String accountIdValue) {
+		String accountId = validateUuid(accountIdValue, "Account ID");
+		return orders.findAllByGuestIdOrderByCreatedAtDesc(accountCartId(accountId));
+	}
+
+	private CartSnapshot getCart(String cartPathId, boolean accountCart) {
 		try {
 			return cartClient.get()
-					.uri("/api/cart/{guestId}", guestId)
+					.uri(accountCart ? "/api/account/cart/{accountId}" : "/api/cart/{guestId}", cartPathId)
 					.retrieve()
 					.body(CartSnapshot.class);
 		}
@@ -260,6 +278,14 @@ public class OrderService {
 		catch (IllegalArgumentException exception) {
 			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, label + " must be a UUID.");
 		}
+	}
+
+	private String accountCartId(String accountId) {
+		return "account:" + accountId;
+	}
+
+	private String guestStorageId(String guestId) {
+		return "guest:" + guestId;
 	}
 
 	public record CartSnapshot(String guestId, List<CartItem> items) {

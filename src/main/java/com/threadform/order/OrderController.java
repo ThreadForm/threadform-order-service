@@ -23,9 +23,11 @@ public class OrderController {
 		this.orders = orders;
 	}
 
-	@PostMapping
-	public ResponseEntity<OrderDocument> checkout(@Valid @RequestBody CheckoutRequest request) {
-		return ResponseEntity.status(HttpStatus.CREATED).body(orders.checkout(request));
+	@PostMapping("/{guestId}")
+	public ResponseEntity<OrderDocument> checkout(
+			@PathVariable String guestId,
+			@Valid @RequestBody CheckoutRequest request) {
+		return ResponseEntity.status(HttpStatus.CREATED).body(orders.checkoutGuest(guestId, request));
 	}
 
 	@GetMapping("/{guestId}")

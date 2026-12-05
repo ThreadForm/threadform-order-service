@@ -4,8 +4,8 @@ Order and guest checkout API for Thread & Form.
 
 ## Current scope
 
-`POST /api/orders` accepts `{ "guestId": "<uuid>", "checkoutId": "<uuid>" }`.
-The checkout ID is the idempotency key and order ID. Checkout reads the cart,
+`POST /api/orders/{guestId}` accepts `{ "checkoutId": "<uuid>" }`. The checkout
+ID is the idempotency key and order ID. Checkout reads the cart,
 reserves inventory, calls the mock Payment API, commits inventory, clears the
 cart, and creates an in-app notification. Order items and totals are snapshotted
 from the cart.
@@ -14,6 +14,11 @@ from the cart.
 include order `status`, `cartStatus`, and `notificationStatus` so a confirmed
 order is not reported as failed if a follow-up cart or notification call fails.
 `COMPENSATION_REQUIRED` indicates inventory release needs attention.
+
+Signed-in checkout uses `POST /api/account/orders/{accountId}` and account
+history uses `GET /api/account/orders/{accountId}`. Account and guest ownership
+keys are stored in separate namespaces; the Gateway requires the matching
+account JWT for the account routes.
 
 The Payment API is mock-only; no real charge is made.
 
