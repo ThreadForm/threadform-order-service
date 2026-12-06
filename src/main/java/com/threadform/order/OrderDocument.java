@@ -16,6 +16,7 @@ public record OrderDocument(
 		String currency,
 		String status,
 		String paymentTransactionId,
+		String paymentStatus,
 		String notificationStatus,
 		String cartStatus,
 		Instant createdAt) {

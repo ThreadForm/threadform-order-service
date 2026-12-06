@@ -30,6 +30,14 @@ public class OrderController {
 		return ResponseEntity.status(HttpStatus.CREATED).body(orders.checkoutGuest(guestId, request));
 	}
 
+	@PostMapping("/{guestId}/{orderId}/payment")
+	public OrderDocument pay(
+			@PathVariable String guestId,
+			@PathVariable String orderId,
+			@Valid @RequestBody MockPaymentDetailsRequest request) {
+		return orders.payGuestOrder(guestId, orderId, request);
+	}
+
 	@GetMapping("/{guestId}")
 	public List<OrderDocument> getOrders(@PathVariable String guestId) {
 		return orders.getOrders(guestId);

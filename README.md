@@ -5,15 +5,25 @@ Order and guest checkout API for Thread & Form.
 ## Current scope
 
 `POST /api/orders/{guestId}` accepts `{ "checkoutId": "<uuid>" }`. The checkout
-ID is the idempotency key and order ID. Checkout reads the cart,
-reserves inventory, calls the mock Payment API, commits inventory, clears the
-cart, and creates an in-app notification. Order items and totals are snapshotted
-from the cart.
+ID is the idempotency key and order ID. It creates a `PENDING_PAYMENT` order
+from a cart snapshot without reserving inventory or calling the Payment API.
+
+Submit the mock payment after order creation using
+`POST /api/orders/{guestId}/{orderId}/payment`; signed-in customers use
+`POST /api/account/orders/{accountId}/{orderId}/payment`. The request contains
+the mock outcome and safe metadata only: card brand, last four digits, and
+expiry month/year. Full card number, cardholder name, and CVV remain in the
+browser and are never sent to a service. An approved result reserves and
+commits inventory, confirms the order, clears the cart, and creates an in-app
+notification. A declined result keeps the order pending and releases its stock
+reservation so payment can be retried.
 
 `GET /api/orders/{guestId}` returns that guest's order history. Responses
-include order `status`, `cartStatus`, and `notificationStatus` so a confirmed
-order is not reported as failed if a follow-up cart or notification call fails.
-`COMPENSATION_REQUIRED` indicates inventory release needs attention.
+include order `status`, `paymentStatus`, `cartStatus`, and `notificationStatus`
+so payment results and follow-up failures are visible. A declined mock payment
+leaves the order in `PENDING_PAYMENT` and releases reserved inventory.
+`COMPENSATION_REQUIRED` indicates that releasing inventory failed and needs
+attention.
 
 Signed-in checkout uses `POST /api/account/orders/{accountId}` and account
 history uses `GET /api/account/orders/{accountId}`. Account and guest ownership

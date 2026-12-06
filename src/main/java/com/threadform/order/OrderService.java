@@ -2,6 +2,7 @@ package com.threadform.order;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.YearMonth;
 import java.util.List;
 import java.util.UUID;
 
@@ -92,21 +93,62 @@ public class OrderService {
 				items,
 				total,
 				currency,
-				"PROCESSING",
+				"PENDING_PAYMENT",
 				null,
+				"NOT_ATTEMPTED",
 				"PENDING",
 				"PENDING",
 				Instant.now());
-		orders.save(order);
+		return orders.save(order);
+	}
 
+	public OrderDocument payGuestOrder(
+			String guestIdValue,
+			String orderIdValue,
+			MockPaymentDetailsRequest request) {
+		String guestId = validateUuid(guestIdValue, "Guest ID");
+		return payOrder(guestStorageId(guestId), guestId, false, orderIdValue, request);
+	}
+
+	public OrderDocument payAccountOrder(
+			String accountIdValue,
+			String orderIdValue,
+			MockPaymentDetailsRequest request) {
+		String accountId = validateUuid(accountIdValue, "Account ID");
+		return payOrder(accountCartId(accountId), accountId, true, orderIdValue, request);
+	}
+
+	private OrderDocument payOrder(
+			String orderOwnerId,
+			String cartPathId,
+			boolean accountCart,
+			String orderIdValue,
+			MockPaymentDetailsRequest request) {
+		String orderId = validateUuid(orderIdValue, "Order ID");
+		OrderDocument order = orders.findById(orderId)
+				.filter(candidate -> candidate.guestId().equals(orderOwnerId))
+				.orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found."));
+		if ("CONFIRMED".equals(order.status()) && "MOCK_APPROVED".equals(order.paymentStatus())) {
+			return order;
+		}
+		if (!"PENDING_PAYMENT".equals(order.status())) {
+			throw new ResponseStatusException(HttpStatus.CONFLICT, "This order is not awaiting payment.");
+		}
+		YearMonth expiry = YearMonth.of(request.expiryYear(), request.expiryMonth());
+		if (expiry.isBefore(YearMonth.now())) {
+			throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The mock card has expired.");
+		}
+
+		String reservationId = UUID.randomUUID().toString();
+		String transactionId = order.paymentTransactionId();
+		String paymentStatus = "PENDING";
 		boolean reserved = false;
-		String transactionId = null;
 		try {
 			inventoryClient.post()
 					.uri("/api/inventory/reservations")
 					.body(new ReserveInventoryRequest(
-							checkoutId,
-							items.stream()
+							reservationId,
+							order.items().stream()
 									.map(item -> new InventoryItem(item.productId(), item.quantity()))
 									.toList()))
 					.retrieve()
@@ -115,69 +157,155 @@ public class OrderService {
 
 			PaymentResponse payment = paymentClient.post()
 					.uri("/api/payments")
-					.body(new PaymentRequest(checkoutId, total, currency))
+					.body(new PaymentRequest(
+							order.id(),
+							order.total(),
+							order.currency(),
+							request.mockOutcome(),
+							request.cardBrand(),
+							request.lastFour(),
+							request.expiryMonth(),
+							request.expiryYear()))
 					.retrieve()
 					.body(PaymentResponse.class);
-			if (payment == null || !"MOCK_APPROVED".equals(payment.status())) {
-				releaseReservation(checkoutId);
+			if (payment == null
+					|| !order.id().equals(payment.orderId())
+					|| payment.transactionId() == null
+					|| payment.status() == null) {
+				releaseReservation(reservationId);
 				reserved = false;
-				throw new ResponseStatusException(HttpStatus.PAYMENT_REQUIRED, "Mock payment was not approved.");
+				throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Payment service returned an invalid result.");
 			}
 			transactionId = payment.transactionId();
+			paymentStatus = payment.status();
+			if ("MOCK_DECLINED".equals(paymentStatus)) {
+				releaseReservation(reservationId);
+				reserved = false;
+				return saveWithStatus(
+						order,
+						"PENDING_PAYMENT",
+						transactionId,
+						paymentStatus,
+						order.notificationStatus(),
+						order.cartStatus());
+			}
+			if (!"MOCK_APPROVED".equals(paymentStatus)) {
+				releaseReservation(reservationId);
+				reserved = false;
+				throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Payment service returned an unknown status.");
+			}
 
 			inventoryClient.put()
-					.uri("/api/inventory/reservations/{orderId}/commit", checkoutId)
+					.uri("/api/inventory/reservations/{orderId}/commit", reservationId)
 					.retrieve()
 					.toBodilessEntity();
 			reserved = false;
-
 		}
 		catch (RestClientException exception) {
 			if (reserved) {
 				try {
-					releaseReservation(checkoutId);
+					releaseReservation(reservationId);
 				}
 				catch (RestClientException releaseException) {
-					logger.error("Could not release inventory for failed order {}", checkoutId, releaseException);
-					saveWithStatus(order, "COMPENSATION_REQUIRED", null, "PENDING", order.cartStatus());
+					logger.error("Could not release inventory for failed order {}", orderId, releaseException);
+					saveWithStatus(
+							order,
+							"COMPENSATION_REQUIRED",
+							transactionId,
+							paymentStatus,
+							order.notificationStatus(),
+							order.cartStatus());
 					throw new ResponseStatusException(
 							HttpStatus.SERVICE_UNAVAILABLE,
-							"Checkout failed and inventory release needs attention. Order ID: " + checkoutId,
+							"Checkout failed and inventory release needs attention. Order ID: " + orderId,
 							releaseException);
 				}
 			}
-			saveFailed(order);
+			String orderStatus = "MOCK_APPROVED".equals(paymentStatus)
+					? "COMPENSATION_REQUIRED"
+					: "PENDING_PAYMENT";
+			saveWithStatus(
+					order,
+					orderStatus,
+					transactionId,
+					paymentStatus,
+					order.notificationStatus(),
+					order.cartStatus());
 			throw checkoutError(exception);
 		}
 		catch (ResponseStatusException exception) {
-			saveFailed(order);
+			saveWithStatus(
+					order,
+					"PENDING_PAYMENT",
+					transactionId,
+					paymentStatus,
+					order.notificationStatus(),
+					order.cartStatus());
 			throw exception;
 		}
 
-		order = saveWithStatus(order, "CONFIRMED", transactionId, "PENDING", "PENDING");
+		OrderDocument paidOrder = saveWithStatus(
+				order,
+				"CONFIRMED",
+				transactionId,
+				paymentStatus,
+				order.notificationStatus(),
+				order.cartStatus());
+		return completeOrder(paidOrder, orderOwnerId, cartPathId, accountCart);
+	}
+
+	private OrderDocument completeOrder(
+			OrderDocument order,
+			String orderOwnerId,
+			String cartPathId,
+			boolean accountCart) {
 		try {
 			cartClient.delete()
 					.uri(accountCart ? "/api/account/cart/{accountId}" : "/api/cart/{guestId}", cartPathId)
 					.retrieve()
 					.toBodilessEntity();
-			order = saveWithStatus(order, "CONFIRMED", order.paymentTransactionId(), "PENDING", "CLEARED");
+			order = saveWithStatus(
+					order,
+					"CONFIRMED",
+					order.paymentTransactionId(),
+					order.paymentStatus(),
+					"PENDING",
+					"CLEARED");
 		}
 		catch (RestClientException exception) {
-			logger.warn("Order {} was confirmed, but its cart could not be cleared.", checkoutId, exception);
-			order = saveWithStatus(order, "CONFIRMED", order.paymentTransactionId(), "PENDING", "FAILED");
+			logger.warn("Order {} was confirmed, but its cart could not be cleared.", order.id(), exception);
+			order = saveWithStatus(
+					order,
+					"CONFIRMED",
+					order.paymentTransactionId(),
+					order.paymentStatus(),
+					"PENDING",
+					"FAILED");
 		}
 
 		try {
 			notificationClient.post()
 					.uri("/api/notifications")
-					.body(new NotificationRequest(checkoutId, orderOwnerId))
+					.body(new NotificationRequest(order.id(), orderOwnerId))
 					.retrieve()
 					.toBodilessEntity();
-			order = saveWithStatus(order, "CONFIRMED", order.paymentTransactionId(), "CREATED", order.cartStatus());
+			order = saveWithStatus(
+					order,
+					"CONFIRMED",
+					order.paymentTransactionId(),
+					order.paymentStatus(),
+					"CREATED",
+					order.cartStatus());
 		}
 		catch (RestClientException exception) {
-			logger.warn("Order {} was confirmed, but its notification could not be created.", checkoutId, exception);
-			order = saveWithStatus(order, "CONFIRMED", order.paymentTransactionId(), "FAILED", order.cartStatus());
+			logger.warn("Order {} was confirmed, but its notification could not be created.", order.id(), exception);
+			order = saveWithStatus(
+					order,
+					"CONFIRMED",
+					order.paymentTransactionId(),
+					order.paymentStatus(),
+					"FAILED",
+					order.cartStatus());
 		}
 		return order;
 	}
@@ -211,19 +339,11 @@ public class OrderService {
 				.toBodilessEntity();
 	}
 
-	private OrderDocument saveFailed(OrderDocument order) {
-		return saveWithStatus(
-				order,
-				"FAILED",
-				order.paymentTransactionId(),
-				order.notificationStatus(),
-				order.cartStatus());
-	}
-
 	private OrderDocument saveWithStatus(
 			OrderDocument order,
 			String status,
 			String transactionId,
+			String paymentStatus,
 			String notificationStatus,
 			String cartStatus) {
 		return orders.save(new OrderDocument(
@@ -234,6 +354,7 @@ public class OrderService {
 				order.currency(),
 				status,
 				transactionId,
+				paymentStatus,
 				notificationStatus,
 				cartStatus,
 				order.createdAt()));
@@ -308,7 +429,15 @@ public class OrderService {
 	public record InventoryItem(String productId, int quantity) {
 	}
 
-	public record PaymentRequest(String orderId, BigDecimal amount, String currency) {
+	public record PaymentRequest(
+			String orderId,
+			BigDecimal amount,
+			String currency,
+			MockPaymentOutcome mockOutcome,
+			String cardBrand,
+			String lastFour,
+			int expiryMonth,
+			int expiryYear) {
 	}
 
 	public record PaymentResponse(String orderId, String transactionId, String status) {
